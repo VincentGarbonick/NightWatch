@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import subprocess
 import sys
@@ -9,7 +10,8 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QPointF, QRectF, QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import (Property, QEasingCurve, QObject, QPointF, QPropertyAnimation, QRectF, QSize, Qt,
+                            QTimer, QUrl, Signal)
 from PySide6.QtGui import (QAction, QColor, QDesktopServices, QFontDatabase, QIcon, QPainter, QPalette, QPen,
                            QPixmap)
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup, QCheckBox, QComboBox,
@@ -177,6 +179,124 @@ class RegionDialog(QDialog):
         return self.canvas.regions
 
 
+# --------------------------------------------------------------------------- night / day switch
+
+
+def _mix(a: QColor, b: QColor, t: float) -> QColor:
+    t = max(0.0, min(1.0, t))
+    return QColor(int(a.red() + (b.red() - a.red()) * t), int(a.green() + (b.green() - a.green()) * t),
+                  int(a.blue() + (b.blue() - a.blue()) * t))
+
+
+class SceneSwitch(QWidget):
+    """Sliding night/day toggle: a crescent moon on a starry track that slides into a sun."""
+    toggled = Signal(bool)                 # True = day
+
+    NIGHT_TRACK, DAY_TRACK = QColor(33, 41, 72), QColor(118, 188, 250)
+    MOON, SUN = QColor(238, 233, 212), QColor(255, 196, 40)
+
+    def __init__(self, day: bool = False, parent=None):
+        super().__init__(parent)
+        self._day = day
+        self._t = 1.0 if day else 0.0
+        self.setFixedSize(72, 34)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setToolTip("Switch between night (low-light) and day detection")
+        self._anim = QPropertyAnimation(self, b"knob", self)
+        self._anim.setDuration(240)
+        self._anim.setEasingCurve(QEasingCurve.Type.InOutCubic)
+
+    def _get_knob(self) -> float:
+        return self._t
+
+    def _set_knob(self, v: float):
+        self._t = float(v)
+        self.update()
+
+    knob = Property(float, _get_knob, _set_knob)
+
+    def isDay(self) -> bool:
+        return self._day
+
+    def setDay(self, day: bool, animate: bool = True, emit: bool = True):
+        if day == self._day:
+            return
+        self._day = day
+        self._anim.stop()
+        if animate and self.isVisible():
+            self._anim.setStartValue(self._t)
+            self._anim.setEndValue(1.0 if day else 0.0)
+            self._anim.start()
+        else:
+            self._set_knob(1.0 if day else 0.0)
+        if emit:
+            self.toggled.emit(day)
+
+    def mouseReleaseEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton and self.isEnabled():
+            self.setDay(not self._day)
+
+    def keyPressEvent(self, e):
+        if e.key() in (Qt.Key.Key_Space, Qt.Key.Key_Return, Qt.Key.Key_Enter) and self.isEnabled():
+            self.setDay(not self._day)
+        else:
+            super().keyPressEvent(e)
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        w, h, t = self.width(), self.height(), self._t
+        track = _mix(self.NIGHT_TRACK, self.DAY_TRACK, t)
+        if not self.isEnabled():
+            track.setAlpha(110)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(track)
+        p.drawRoundedRect(QRectF(1, 1, w - 2, h - 2), (h - 2) / 2, (h - 2) / 2)
+        # stars (night, right side) and a little cloud (day, left side)
+        star = QColor(255, 255, 255, int(220 * (1 - t)))
+        p.setBrush(star)
+        for x, y, r in ((47, 10, 1.4), (56, 17, 1.1), (50, 24, 1.6), (62, 11, 0.9)):
+            p.drawEllipse(QPointF(x, y), r, r)
+        cloud = QColor(255, 255, 255, int(235 * t))
+        p.setBrush(cloud)
+        for x, y, rx, ry in ((14, 21, 7, 4.5), (20, 18, 6, 5.5), (25, 21, 6, 4.5)):
+            p.drawEllipse(QPointF(x, y), rx, ry)
+        # knob
+        d = h - 8
+        cx = 4 + d / 2 + t * (w - 8 - d)
+        cy = h / 2
+        rays = max(0.0, 2 * t - 1)
+        if rays > 0:
+            pen = QPen(QColor(self.SUN.red(), self.SUN.green(), self.SUN.blue(), int(255 * rays)), 2)
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            p.setPen(pen)
+            for k in range(8):
+                a = k * math.pi / 4
+                r0, r1 = d * 0.36, d * 0.50
+                p.drawLine(QPointF(cx + r0 * math.cos(a), cy + r0 * math.sin(a)),
+                           QPointF(cx + r1 * math.cos(a), cy + r1 * math.sin(a)))
+            p.setPen(Qt.PenStyle.NoPen)
+        disk_r = d / 2 * (1 - 0.34 * t)
+        p.setBrush(_mix(self.MOON, self.SUN, t))
+        p.drawEllipse(QPointF(cx, cy), disk_r, disk_r)
+        bite = max(0.0, 1 - 2 * t)
+        if bite > 0:                              # crescent: cover part of the disk with track colour
+            c = QColor(track)
+            c.setAlpha(int(255 * bite))
+            p.setBrush(c)
+            p.drawEllipse(QPointF(cx + d * 0.22, cy - d * 0.16), d * 0.40, d * 0.40)
+            crater = QColor(200, 194, 170, int(200 * bite))
+            p.setBrush(crater)
+            p.drawEllipse(QPointF(cx - d * 0.18, cy + d * 0.12), d * 0.07, d * 0.07)
+            p.drawEllipse(QPointF(cx - d * 0.05, cy + d * 0.26), d * 0.05, d * 0.05)
+        if self.hasFocus():
+            p.setPen(QPen(QColor(255, 255, 255, 120), 1, Qt.PenStyle.DotLine))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRoundedRect(QRectF(0.5, 0.5, w - 1, h - 1), h / 2, h / 2)
+        p.end()
+
+
 # --------------------------------------------------------------------------- platform / GPU setup
 
 
@@ -339,6 +459,7 @@ class MainWindow(QMainWindow):
         self.last_out = None
         self.probe_pool = ThreadPoolExecutor(max_workers=4)
         self.settings = self._load_settings()
+        apply_theme(QApplication.instance(), self.settings.scene)
 
         self.bridge.file_progress.connect(self._on_file_progress)
         self.bridge.file_done.connect(self._on_file_done)
@@ -369,6 +490,7 @@ class MainWindow(QMainWindow):
         left.setFixedWidth(430)
         ll = QVBoxLayout(left)
         ll.setContentsMargins(0, 0, 0, 0)
+        ll.addWidget(self._build_scene_header())
         ll.addWidget(self._build_system_box())
         ll.addWidget(self._build_detection_box())
         ll.addWidget(self._build_output_box())
@@ -475,6 +597,67 @@ class MainWindow(QMainWindow):
         root.addWidget(right, 1)
         self.setCentralWidget(central)
 
+    def _build_scene_header(self) -> QWidget:
+        box = QFrame()
+        box.setObjectName("scene")
+        g = QGridLayout(box)
+        g.setContentsMargins(12, 10, 12, 10)
+        self.lbl_night = QLabel("Night")
+        self.lbl_day = QLabel("Day")
+        for lbl in (self.lbl_night, self.lbl_day):
+            lbl.setObjectName("scenelbl")
+            lbl.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.scene_switch = SceneSwitch(day=self.settings.scene == "day")
+        self.scene_switch.toggled.connect(self._on_scene_toggled)
+        self.lbl_night.mousePressEvent = lambda e: self.scene_switch.isEnabled() and self.scene_switch.setDay(False)
+        self.lbl_day.mousePressEvent = lambda e: self.scene_switch.isEnabled() and self.scene_switch.setDay(True)
+        g.addWidget(self.lbl_night, 0, 0)
+        g.addWidget(self.scene_switch, 0, 1)
+        g.addWidget(self.lbl_day, 0, 2)
+        g.setColumnStretch(3, 1)
+        self.scene_desc = QLabel()
+        self.scene_desc.setObjectName("dim")
+        self.scene_desc.setWordWrap(True)
+        g.addWidget(self.scene_desc, 1, 0, 1, 4)
+        return box
+
+    def _on_scene_toggled(self, day: bool):
+        self.settings.scene = "day" if day else "night"
+        apply_theme(QApplication.instance(), self.settings.scene)
+        self._sync_scene_ui()
+        self._recolor()
+        self._save_settings()
+
+    def _sync_scene_ui(self):
+        day = self.settings.scene == "day"
+        self.dark_boost.setVisible(not day)
+        self.day_shadows.setVisible(day)
+        self.scene_only.setText("Daytime only (skip dark scenes)" if day else "Night-time only (skip bright scenes)")
+        self.scene_desc.setText(
+            "Daylight pipeline: background model with shadow detection. Ignores cloud shadows, the sun "
+            "coming out, auto-exposure and trees in the wind." if day else
+            "Low-light pipeline: lifts shadows, learns sensor noise, catches headlights and lights "
+            "switching on or off.")
+        on, off = ("font-weight:700;", "color:%s;" % theme()["dim"])
+        self.lbl_day.setStyleSheet(on if day else off)
+        self.lbl_night.setStyleSheet(off if day else on)
+        if self.scene_switch.isDay() != day:
+            self.scene_switch.setDay(day, animate=False, emit=False)
+        self.setWindowTitle(f"Nightwatch {__version__}: CCTV event finder ({'day' if day else 'night'} mode)")
+        self._sync_mode()
+
+    def _recolor(self):
+        T = theme()
+        for r in range(self.queue.rowCount()):
+            it = self.queue.item(r, Q_STATUS)
+            if it is None:
+                continue
+            if it.text().startswith("done"):
+                it.setForeground(QColor(T["ok"]))
+            elif it.text().startswith("error"):
+                it.setForeground(QColor(T["err"]))
+        self._update_system_label()
+
     def _build_system_box(self) -> QGroupBox:
         box = QGroupBox("System")
         row = QHBoxLayout(box)
@@ -494,7 +677,7 @@ class MainWindow(QMainWindow):
         if S.platform and S.platform != system.detected_platform():
             txt += "\n(this computer looks like " + system.detected_platform().title() + ")"
         self.sys_lbl.setText(txt)
-        self.sys_lbl.setStyleSheet("" if ok else "color:#ff8a80")
+        self.sys_lbl.setStyleSheet("" if ok else f"color:{theme()['err']}")
 
     def _open_setup(self):
         dlg = SetupDialog(self, self.settings)
@@ -541,8 +724,11 @@ class MainWindow(QMainWindow):
         self.auto_sup = QCheckBox("Auto-ignore constantly changing areas")
         self.auto_sup.setToolTip("Learns and ignores pixels that change most of the time: "
                                  "the on-screen clock, blinking LEDs, branches in wind, flicker.")
-        self.night_only = QCheckBox("Night-time only (skip bright scenes)")
-        for w in (self.dark_boost, self.auto_sup, self.night_only):
+        self.day_shadows = QCheckBox("Ignore moving shadows (people, cars, clouds)")
+        self.day_shadows.setToolTip("Day mode: pixels that are just darker versions of the background "
+                                    "(cast shadows) don't count as motion.")
+        self.scene_only = QCheckBox("Night-time only (skip bright scenes)")
+        for w in (self.dark_boost, self.day_shadows, self.auto_sup, self.scene_only):
             form.addRow("", w)
 
         self.adv_btn = QToolButton()
@@ -619,9 +805,11 @@ class MainWindow(QMainWindow):
 
     def _sync_mode(self, *_):
         on = self.mode_comp.isChecked()
+        day = self.settings.scene == "day"
         self.comp_opts.setEnabled(on)
         self.overlay.setEnabled(on and not self.fast.isChecked())
-        self.brighten.setEnabled(on and not self.fast.isChecked())
+        self.brighten.setEnabled(on and not self.fast.isChecked() and not day)
+        self.brighten.setToolTip("Not used in day mode." if day else "Lift the shadows in the compilation video.")
 
     # ------------------------------------------------------------------ settings
     def _load_settings(self) -> Settings:
@@ -651,7 +839,8 @@ class MainWindow(QMainWindow):
         self.min_size.setValue(S.min_object_pct)
         self.dark_boost.setChecked(S.dark_boost)
         self.auto_sup.setChecked(S.auto_suppress)
-        self.night_only.setChecked(S.night_only)
+        self.scene_only.setChecked(S.scene_only)
+        self.day_shadows.setChecked(S.day_shadows)
         self.afps.setValue(S.analysis_fps)
         self.awidth.setValue(S.analysis_width)
         self.min_ev.setValue(S.min_event_s)
@@ -667,7 +856,7 @@ class MainWindow(QMainWindow):
         self.fast.setChecked(S.fast_copy)
         self.keep.setChecked(S.keep_clips)
         self._update_regions_label()
-        self._sync_mode()
+        self._sync_scene_ui()
 
     def _ui_to_settings(self) -> Settings:
         S = self.settings
@@ -675,7 +864,8 @@ class MainWindow(QMainWindow):
         S.min_object_pct = self.min_size.value()
         S.dark_boost = self.dark_boost.isChecked()
         S.auto_suppress = self.auto_sup.isChecked()
-        S.night_only = self.night_only.isChecked()
+        S.scene_only = self.scene_only.isChecked()
+        S.day_shadows = self.day_shadows.isChecked()
         S.analysis_fps = self.afps.value()
         S.analysis_width = self.awidth.value()
         S.min_event_s = self.min_ev.value()
@@ -818,6 +1008,7 @@ class MainWindow(QMainWindow):
         self.btn_cancel.setEnabled(busy)
         for box in self.findChildren(QGroupBox):
             box.setEnabled(not busy)
+        self.scene_switch.setEnabled(not busy)      # the running job keeps its scene
 
     def _start(self):
         if not self.files:
@@ -901,12 +1092,12 @@ class MainWindow(QMainWindow):
         if r.error:
             st.setText("error")
             st.setToolTip(r.error)
-            st.setForeground(QColor(255, 138, 128))
+            st.setForeground(QColor(theme()["err"]))
         else:
             spd = (r.info.duration / r.elapsed) if r.elapsed > 0 else 0
             st.setText(f"done · {spd:.0f}× realtime" + (" · GPU" if r.decoder != "CPU" else ""))
             st.setToolTip(f"Decoded with: {r.decoder}")
-            st.setForeground(QColor(140, 200, 150))
+            st.setForeground(QColor(theme()["ok"]))
         self.queue.item(i, Q_EVENTS).setText("!" if r.error else str(len(r.events)))
         for ev in r.events:
             self._add_event_row(r, ev)
@@ -1027,60 +1218,96 @@ class MainWindow(QMainWindow):
         e.accept()
 
 
-STYLE = """
-QLabel#dim { color: #8b9098; }
-QLabel#warn { color: #ffb74d; }
-QToolButton#link { border: none; color: #8fb3ff; padding: 0; }
-QGroupBox { border: 1px solid #33373e; border-radius: 6px; margin-top: 12px; padding: 8px 6px 6px 6px; }
-QGroupBox::title { subcontrol-origin: margin; left: 8px; padding: 0 4px; color: #c8ccd2; font-weight: 600; }
-QCheckBox::indicator, QRadioButton::indicator { width: 14px; height: 14px; }
-QCheckBox::indicator { border: 1px solid #6b7079; border-radius: 3px; background: #16181b; }
-QRadioButton::indicator { border: 1px solid #6b7079; border-radius: 8px; background: #16181b; }
-QCheckBox::indicator:checked, QRadioButton::indicator:checked { background: #d6a82e; border-color: #d6a82e; }
-QRadioButton::indicator:checked { background: qradialgradient(cx:0.5, cy:0.5, radius:0.5, fx:0.5, fy:0.5,
-    stop:0 #d6a82e, stop:0.42 #d6a82e, stop:0.5 #16181b, stop:1 #16181b); border: 1px solid #d6a82e; }
-QCheckBox::indicator:disabled, QRadioButton::indicator:disabled { border-color: #3a3e45; background: #1d1f23; }
-QCheckBox::indicator:checked:disabled { background: #6b5a2a; border-color: #6b5a2a; }
-QPushButton#start { font-weight: 600; padding: 7px 14px; background: #d6a82e; color: #16181b;
-                    border: none; border-radius: 4px; }
-QPushButton#start:disabled { background: #4a4330; color: #8b8572; }
-QProgressBar { border: none; background: #24272c; border-radius: 4px; }
-QProgressBar::chunk { background: #d6a82e; border-radius: 4px; }
-QTableWidget QProgressBar { background: #24272c; color: #d0d3d8; text-align: center; border-radius: 3px; }
-QTableWidget QProgressBar::chunk { background: #3f6aa3; }
-QHeaderView::section { background: #26292e; color: #b8bcc3; border: none; border-right: 1px solid #1c1e22;
-                       padding: 4px 6px; }
+THEMES = {
+    "night": dict(window="#1e2025", base="#181a1e", alt="#202328", text="#e1e3e6", button="#2a2d33",
+                  accent="#d6a82e", accent_text="#16181b", placeholder="#787c82", disabled="#6e7176",
+                  dim="#8b9098", warn="#ffb74d", link="#8fb3ff", border="#33373e", title="#c8ccd2",
+                  ind_border="#6b7079", ind_bg="#16181b", ind_dis_border="#3a3e45", ind_dis_bg="#1d1f23",
+                  checked_dis="#6b5a2a", start_dis_bg="#4a4330", start_dis_fg="#8b8572", track="#24272c",
+                  queue_chunk="#3f6aa3", queue_text="#d0d3d8", header_bg="#26292e", header_fg="#b8bcc3",
+                  header_sep="#1c1e22", panel="#23262c", ok="#8cc896", err="#ff8a80"),
+    "day": dict(window="#f3f5f8", base="#ffffff", alt="#f2f5f9", text="#1d232b", button="#e7ebf0",
+                accent="#2f7bd8", accent_text="#ffffff", placeholder="#8a919b", disabled="#a3a9b1",
+                dim="#66707c", warn="#b26a00", link="#1f6fd1", border="#d3d9e1", title="#2b3440",
+                ind_border="#8d96a2", ind_bg="#ffffff", ind_dis_border="#c9cfd6", ind_dis_bg="#eef1f4",
+                checked_dis="#a9c6ea", start_dis_bg="#c4d7ef", start_dis_fg="#f5f8fc", track="#e1e6ec",
+                queue_chunk="#69a2e8", queue_text="#1d232b", header_bg="#e8ecf1", header_fg="#3a4450",
+                header_sep="#d3d9e1", panel="#e9f1fb", ok="#1f8a43", err="#c62828"),
+}
+_current = {"name": "night"}
+
+
+def theme() -> dict:
+    return THEMES[_current["name"]]
+
+
+def make_style(T: dict) -> str:
+    return f"""
+QLabel#dim {{ color: {T['dim']}; }}
+QLabel#warn {{ color: {T['warn']}; }}
+QLabel#scenelbl {{ font-size: 13px; padding: 0 4px; }}
+QFrame#scene {{ background: {T['panel']}; border: 1px solid {T['border']}; border-radius: 8px; }}
+QToolButton#link {{ border: none; color: {T['link']}; padding: 0; }}
+QGroupBox {{ border: 1px solid {T['border']}; border-radius: 6px; margin-top: 12px; padding: 8px 6px 6px 6px; }}
+QGroupBox::title {{ subcontrol-origin: margin; left: 8px; padding: 0 4px; color: {T['title']}; font-weight: 600; }}
+QCheckBox::indicator, QRadioButton::indicator {{ width: 14px; height: 14px; }}
+QCheckBox::indicator {{ border: 1px solid {T['ind_border']}; border-radius: 3px; background: {T['ind_bg']}; }}
+QRadioButton::indicator {{ border: 1px solid {T['ind_border']}; border-radius: 8px; background: {T['ind_bg']}; }}
+QCheckBox::indicator:checked {{ background: {T['accent']}; border-color: {T['accent']}; }}
+QRadioButton::indicator:checked {{ background: qradialgradient(cx:0.5, cy:0.5, radius:0.5, fx:0.5, fy:0.5,
+    stop:0 {T['accent']}, stop:0.42 {T['accent']}, stop:0.5 {T['ind_bg']}, stop:1 {T['ind_bg']});
+    border: 1px solid {T['accent']}; }}
+QCheckBox::indicator:disabled, QRadioButton::indicator:disabled {{ border-color: {T['ind_dis_border']};
+    background: {T['ind_dis_bg']}; }}
+QCheckBox::indicator:checked:disabled {{ background: {T['checked_dis']}; border-color: {T['checked_dis']}; }}
+QPushButton#start {{ font-weight: 600; padding: 7px 14px; background: {T['accent']}; color: {T['accent_text']};
+                    border: none; border-radius: 4px; }}
+QPushButton#start:disabled {{ background: {T['start_dis_bg']}; color: {T['start_dis_fg']}; }}
+QProgressBar {{ border: none; background: {T['track']}; border-radius: 4px; }}
+QProgressBar::chunk {{ background: {T['accent']}; border-radius: 4px; }}
+QTableWidget QProgressBar {{ background: {T['track']}; color: {T['queue_text']}; text-align: center; border-radius: 3px; }}
+QTableWidget QProgressBar::chunk {{ background: {T['queue_chunk']}; }}
+QHeaderView::section {{ background: {T['header_bg']}; color: {T['header_fg']}; border: none;
+                       border-right: 1px solid {T['header_sep']}; padding: 4px 6px; }}
 """
 
 
-def _dark_palette(app: QApplication):
+def apply_theme(app: QApplication, name: str):
+    """Dark Fusion theme for night mode, light for day mode."""
+    if app is None or os.environ.get("NIGHTWATCH_SYSTEM_THEME") == "1":
+        return
+    name = "day" if name == "day" else "night"
+    _current["name"] = name
+    T = THEMES[name]
     app.setStyle("Fusion")
     p = QPalette()
-    base, alt, text = QColor(24, 26, 30), QColor(32, 35, 40), QColor(225, 227, 230)
-    p.setColor(QPalette.ColorRole.Window, QColor(30, 32, 37))
-    p.setColor(QPalette.ColorRole.WindowText, text)
-    p.setColor(QPalette.ColorRole.Base, base)
-    p.setColor(QPalette.ColorRole.AlternateBase, alt)
-    p.setColor(QPalette.ColorRole.ToolTipBase, alt)
-    p.setColor(QPalette.ColorRole.ToolTipText, text)
-    p.setColor(QPalette.ColorRole.Text, text)
-    p.setColor(QPalette.ColorRole.Button, QColor(42, 45, 51))
-    p.setColor(QPalette.ColorRole.ButtonText, text)
-    p.setColor(QPalette.ColorRole.Highlight, QColor(214, 168, 46))
-    p.setColor(QPalette.ColorRole.HighlightedText, QColor(20, 20, 20))
-    p.setColor(QPalette.ColorRole.PlaceholderText, QColor(120, 124, 130))
-    for role in (QPalette.ColorRole.WindowText, QPalette.ColorRole.Text, QPalette.ColorRole.ButtonText):
-        p.setColor(QPalette.ColorGroup.Disabled, role, QColor(110, 113, 118))
+    c = lambda k: QColor(T[k])   # noqa: E731
+    R = QPalette.ColorRole
+    for role, key in ((R.Window, "window"), (R.WindowText, "text"), (R.Base, "base"), (R.AlternateBase, "alt"),
+                      (R.ToolTipBase, "alt"), (R.ToolTipText, "text"), (R.Text, "text"), (R.Button, "button"),
+                      (R.ButtonText, "text"), (R.Highlight, "accent"), (R.HighlightedText, "accent_text"),
+                      (R.PlaceholderText, "placeholder"), (R.Link, "link")):
+        p.setColor(role, c(key))
+    if name == "day":   # Fusion derives bevels from these; keep them soft on a light background
+        p.setColor(R.Light, QColor("#ffffff"))
+        p.setColor(R.Midlight, QColor("#eef1f5"))
+        p.setColor(R.Mid, QColor("#c9d0d8"))
+        p.setColor(R.Dark, QColor("#aab3be"))
+        p.setColor(R.Shadow, QColor("#8f99a5"))
+    for role in (R.WindowText, R.Text, R.ButtonText):
+        p.setColor(QPalette.ColorGroup.Disabled, role, c("disabled"))
     app.setPalette(p)
-    app.setStyleSheet(STYLE)
+    app.setStyleSheet(make_style(T))
+
+
+def _dark_palette(app: QApplication):
+    apply_theme(app, "night")
 
 
 def main(argv=None) -> int:
     app = QApplication(argv if argv is not None else sys.argv)
     app.setApplicationName("Nightwatch")
-    if os.environ.get("NIGHTWATCH_SYSTEM_THEME") != "1":
-        _dark_palette(app)
-    w = MainWindow()
+    w = MainWindow()            # applies the saved night/day theme
     extra = [a for a in (argv or sys.argv)[1:] if a not in ("gui",) and Path(a).exists()]
     if extra:
         w.add_paths(extra)

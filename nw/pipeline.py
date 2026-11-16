@@ -63,6 +63,8 @@ def run(files: list[str], S: Settings, outdir: str, cb: Callbacks | None = None,
     results: list[FileResult | None] = [None] * len(files)
     cb.stage(f"Analysing {len(files)} file(s)")
     cb.log(f"Output folder: {run_dir}")
+    cb.log("Scene: " + ("day (daylight pipeline: background model + shadow/cloud/sun handling)" if S.is_day
+                        else "night (low-light pipeline)"))
 
     def job(i: int, path: str) -> tuple[int, FileResult]:
         dbg = str(run_dir / f"debug_{Path(path).stem}.mp4") if debug_video else None

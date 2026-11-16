@@ -40,7 +40,14 @@ def build_parser() -> argparse.ArgumentParser:
     sc.add_argument("--pre", type=float, help="seconds before each event (default 2)")
     sc.add_argument("--post", type=float, help="seconds after each event (default 3)")
     sc.add_argument("--merge-gap", type=float, help="merge events closer than this many seconds (default 3)")
-    sc.add_argument("--night-only", action="store_true", help="skip events in bright/daytime scenes")
+    sc.add_argument("--scene", choices=["night", "day"],
+                    help="detection pipeline: night (low-light, default) or day (background model with "
+                         "shadow, cloud and sun handling)")
+    sc.add_argument("--scene-only", action="store_true",
+                    help="skip events whose lighting doesn't match the scene (bright scenes in night mode, "
+                         "dark scenes in day mode)")
+    sc.add_argument("--night-only", action="store_true", help=argparse.SUPPRESS)   # pre-0.3 name
+    sc.add_argument("--no-shadows", action="store_true", help="day mode: don't ignore moving shadows")
     sc.add_argument("--no-overlay", action="store_true", help="don't burn file/time text into the compilation")
     sc.add_argument("--no-brighten", action="store_true", help="don't brighten the compilation")
     sc.add_argument("--no-auto-ignore", action="store_true", help="disable learning of constantly-changing areas")
@@ -113,7 +120,13 @@ def main(argv=None) -> int:
     S.mode = "compile" if a.compile else "timestamps"
     S.fast_copy = a.fast or S.fast_copy
     S.keep_clips = a.keep_clips or S.keep_clips
-    S.night_only = a.night_only or S.night_only
+    if a.night_only:
+        S.scene, S.scene_only = "night", True
+    if a.scene:
+        S.scene = a.scene
+    S.scene_only = a.scene_only or S.scene_only
+    if a.no_shadows:
+        S.day_shadows = False
     if a.no_overlay:
         S.overlay = False
     if a.no_brighten:

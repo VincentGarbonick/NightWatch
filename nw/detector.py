@@ -43,9 +43,11 @@ class Settings:
     min_object_pct: float = 0.05         # smallest blob, % of frame area
     analysis_fps: float = 5.0
     analysis_width: int = 320
-    dark_boost: bool = True
+    scene: str = "night"                 # night (low-light pipeline) | day (MOG2 + shadow pipeline)
+    dark_boost: bool = True              # night: lift shadows before detecting
+    day_shadows: bool = True             # day: detect and ignore moving shadows
     auto_suppress: bool = True           # learn & ignore constantly-changing pixels
-    night_only: bool = False             # drop events in bright (daytime) scenes
+    scene_only: bool = False             # drop events whose lighting doesn't match the scene
     night_threshold: int = 70            # mean luma (0-255) above which a scene is "bright"
     ignore_regions: list = field(default_factory=list)   # [[x, y, w, h], ...] normalised 0-1
     min_event_s: float = 0.8
@@ -73,7 +75,10 @@ class Settings:
     @classmethod
     def from_dict(cls, d: dict) -> "Settings":
         s = cls()
-        for k, v in (d or {}).items():
+        d = dict(d or {})
+        if "night_only" in d and "scene_only" not in d:      # v0.1/0.2 settings
+            d["scene_only"] = d.pop("night_only")
+        for k, v in d.items():
             if hasattr(s, k):
                 default = getattr(s, k)
                 try:
@@ -98,6 +103,16 @@ class Settings:
     @property
     def floor(self) -> float:
         return 12.0 - 1.0 * max(1, min(10, self.sensitivity))     # 11 .. 2 (boosted grey levels)
+
+    @property
+    def mog_var_threshold(self) -> float:
+        """Day mode: MOG2 variance threshold, 48 (sens 1) .. 7 (sens 10); OpenCV's default 16 ~ sens 6."""
+        f = (max(1, min(10, self.sensitivity)) - 1) / 9.0
+        return float(math.exp(math.log(48.0) * (1 - f) + math.log(7.0) * f))
+
+    @property
+    def is_day(self) -> bool:
+        return self.scene == "day"
 
 
 # --------------------------------------------------------------------------- results
@@ -152,7 +167,7 @@ class Cancelled(Exception):
 class _Track:
     __slots__ = ("id", "birth", "last", "ox", "oy", "cx", "cy", "bbox", "age", "max_disp",
                  "big_frames", "confirmed", "bright", "max_area", "dsign", "history",
-                 "first_active", "sudden")
+                 "first_active", "sudden", "path")
 
     def __init__(self, tid, idx, cx, cy, bbox, area, bright, dsign, area_pct):
         self.id = tid
@@ -171,12 +186,219 @@ class _Track:
         self.history = [(idx, area_pct)]
         self.first_active = None
         self.sudden = False       # became large within its first two frames (light switched)
+        self.path = 0.0           # distance the centroid has travelled (for straightness)
 
 
 def _overlap(a, b, pad):
     ax, ay, aw, ah = a
     bx, by, bw, bh = b
     return not (ax - pad > bx + bw or bx > ax + aw + pad or ay - pad > by + bh or by > ay + ah + pad)
+
+
+# --------------------------------------------------------------------------- segmenters
+
+
+class _SegOut:
+    __slots__ = ("fg", "d", "shift", "skip", "shadow", "jitter", "cur", "ref")
+
+    def __init__(self, fg, d=None, shift=0.0, skip=False, shadow=None, jitter=None, cur=None, ref=None):
+        self.fg, self.d, self.shift, self.skip, self.shadow, self.jitter = fg, d, shift, skip, shadow, jitter
+        self.cur, self.ref = cur, ref
+
+
+class _NightSegmenter:
+    """Low-light foreground: dark boost, per-pixel noise model, gain compensation."""
+    kind = "night"
+
+    def __init__(self, S, aw, ah, afps, keep):
+        self.S, self.keep = S, keep
+        self.a_bg = 1.0 / (4.0 * afps)            # background time constant ~4 s
+        self.a_noise = 1.0 / (10.0 * afps)
+        self.a_chronic = 1.0 / (120.0 * afps)     # chronic-activity window ~2 min
+        self.warm_frames = int(2.0 * afps)
+        self.suppress_after = int(5 * afps)
+        self.k, self.floor = S.k_noise, S.floor
+        self.k_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+        self.k_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+        self.bg = self.noise = self.chronic = None
+        self.sup_frac = 0.0
+
+    def step(self, small, raw, idx) -> _SegOut:
+        S = self.S
+        g = cv2.LUT(raw, _BOOST) if S.dark_boost else raw
+        f = cv2.GaussianBlur(g.astype(np.float32), (0, 0), 1.0)
+        if self.bg is None:
+            self.bg = f.copy()
+            self.noise = np.full_like(f, 1.5)
+            self.chronic = np.zeros_like(f)
+        bg, noise = self.bg, self.noise
+        d = f - bg
+        # Global gain compensation: cheap webcams "breathe" (auto-exposure, keyframe
+        # pops). Remove the frame-wide median shift; flag big jumps as global light changes.
+        shift = float(np.median(d[::3, ::3]))
+        d -= shift
+        ad = np.abs(d)
+        thr = self.k * noise + self.floor
+        fg_raw = ad > thr
+        if idx < self.warm_frames:
+            noise += (ad - noise) / (idx + 1)
+            np.maximum(noise, 0.5, out=noise)
+        else:
+            upd = ~fg_raw
+            noise[upd] += self.a_noise * (np.minimum(ad[upd], thr[upd]) - noise[upd])
+            np.maximum(noise, 0.5, out=noise)
+        bg += self.a_bg * (f - bg)
+        ac = max(1.0 / (idx + 1), self.a_chronic)
+        self.chronic += ac * (fg_raw.astype(np.float32) - self.chronic)
+        fg = (fg_raw & self.keep).astype(np.uint8)
+        self.sup_frac = 0.0
+        if S.auto_suppress and idx >= self.suppress_after:
+            sup = cv2.dilate((self.chronic > 0.3).astype(np.uint8), self.k_open)
+            fg[sup > 0] = 0
+            self.sup_frac = float(sup.mean())
+        fg = cv2.morphologyEx(fg, cv2.MORPH_OPEN, self.k_open)
+        fg = cv2.morphologyEx(fg, cv2.MORPH_CLOSE, self.k_close)
+        return _SegOut(fg, d=d, shift=shift)
+
+
+class _DaySegmenter:
+    """Daylight foreground: the classic pipeline.
+
+    local illumination normalisation -> MOG2 background subtraction (multi-modal,
+    so swaying leaves become part of the background) with shadow detection -> drop
+    shadows -> chronic-motion suppression -> morphology. Two day-specific guards:
+
+    * Illumination normalisation uses a coarse grid of *median* brightness ratios
+      against a slow reference image. Soft, large-scale changes (cloud shadows,
+      the sun coming out, auto-exposure) divide out; objects much smaller than a
+      grid cell barely move a cell's median, so they survive.
+    * A "flicker zone" map: pixels that keep flipping between changed/unchanged
+      (thrashing leaves, rippling water, flags). Blobs that sit inside a flicker
+      zone are ignored. A car passing flips a road pixel twice; a branch in wind
+      flips it constantly, so the two separate cleanly.
+
+    * Overlay mask: burned-in text (clock, camera name) is white-on-black, a contrast
+      natural scenes almost never have, near the top or bottom edge. Those spots are
+      found in the reference image, joined into text lines and ignored.
+    * Texture check: a lighting change scales what is already there, so the local
+      pattern (grass, asphalt, brickwork) still correlates with the remembered scene.
+      A real object replaces the pattern. Blobs whose patch correlates strongly with
+      the reference image, or where neither image has any texture, are lighting.
+
+    Sudden whole-scene changes that survive normalisation skip detection and speed up
+    learning instead of producing events.
+    """
+    GRID = (8, 5)
+    kind = "day"
+
+    def __init__(self, S, aw, ah, afps, keep):
+        self.S, self.keep = S, keep
+        self.afps = afps
+        self.mog = cv2.createBackgroundSubtractorMOG2(history=int(90 * afps),
+                                                      varThreshold=S.mog_var_threshold,
+                                                      detectShadows=bool(S.day_shadows))
+        if S.day_shadows:
+            self.mog.setShadowThreshold(0.5)
+            self.mog.setShadowValue(127)
+        # Flat, clean areas (sky, walls) learn a tiny variance and then trip on any residual
+        # lighting error; give every pixel a minimum tolerance (sigma ~3.5 grey levels).
+        self.mog.setVarMin(12.0)
+        self.a_ref = 1.0 / (180.0 * afps)         # exposure reference follows over ~3 min
+        self.a_chronic = 1.0 / (120.0 * afps)
+        self.warm_frames = int(3.0 * afps)
+        self.suppress_after = int(8 * afps)
+        self.k_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+        self.k_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+        self.ref = None
+        self.chronic = np.zeros((ah, aw), np.float32)
+        self.flicker = np.zeros((ah, aw), np.float32)
+        self.a_flicker = 1.0 / (60.0 * afps)
+        self.prev_fg = None
+        self.k_zone = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+        self.k_fill = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (21, 21))
+        self.zone_after = self.warm_frames
+        self.overlay = None
+        self.overlay_every = max(1, int(2 * afps))
+        self.k_line = cv2.getStructuringElement(cv2.MORPH_RECT, (15, 3))
+        self.k_ov = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+        self.band = np.zeros((ah, aw), np.uint8)
+        self.band[:max(1, int(0.15 * ah))] = 1
+        self.band[int(0.85 * ah):] = 1
+        self.boost = 0
+        self.sup_frac = 0.0
+        self.aw, self.ah = aw, ah
+
+    def _gain_map(self, rf: np.ndarray) -> np.ndarray:
+        gw, gh = self.GRID
+        sub = (self.ref[::4, ::4] / rf[::4, ::4])
+        h, w = sub.shape
+        ch, cw = max(1, h // gh), max(1, w // gw)
+        cells = sub[:ch * gh, :cw * gw].reshape(gh, ch, gw, cw).transpose(0, 2, 1, 3).reshape(gh, gw, -1)
+        med = np.median(cells, axis=2).astype(np.float32)
+        gmap = cv2.resize(med, (self.aw, self.ah), interpolation=cv2.INTER_LINEAR)
+        return np.clip(gmap, 0.6, 1.7)
+
+    def step(self, small, raw, idx) -> _SegOut:
+        S = self.S
+        rf = raw.astype(np.float32) + 1.0
+        if self.ref is None:
+            self.ref = rf.copy()
+        gmap = self._gain_map(rf)
+        # Clipped highlights (and burned-in white OSD text) don't change with the light,
+        # so they are left as they are.
+        # (white now *and* in the reference = overlay/clipped; a sky that just got brighter isn't)
+        hi = cv2.dilate(((raw >= 238) & (self.ref >= 230)).astype(np.uint8), self.k_open)
+        gmap = np.where(hi > 0, 1.0, gmap).astype(np.float32)
+        frame = np.clip(small.astype(np.float32) * gmap[..., None], 0, 255).astype(np.uint8)
+        self.ref += self.a_ref * (rf - self.ref)
+        frame = cv2.GaussianBlur(frame, (3, 3), 0)
+
+        lr = 0.08 if self.boost > 0 else -1
+        m = self.mog.apply(frame, learningRate=lr)
+        fg_raw = m == 255
+        shadow = (m == 127) if S.day_shadows else None
+        changed = float(np.count_nonzero(m)) / m.size
+        skip = False
+        if idx >= self.warm_frames and changed > 0.35:
+            self.boost = int(2 * self.afps)       # relearn quickly; don't call it an event
+            skip = True
+        elif self.boost > 0:
+            self.boost -= 1
+            skip = changed > 0.15
+        ac = max(1.0 / (idx + 1), self.a_chronic)
+        af = max(1.0 / (idx + 1), self.a_flicker)
+        if not skip:
+            self.chronic += ac * (fg_raw.astype(np.float32) - self.chronic)
+            if self.prev_fg is not None:
+                self.flicker += af * ((fg_raw != self.prev_fg).astype(np.float32) - self.flicker)
+        self.prev_fg = fg_raw
+        jitter = None
+        if S.auto_suppress and idx >= self.zone_after:
+            # flickering pixels, grown and with their interior filled: a whole tree is one zone
+            jitter = cv2.dilate((self.flicker > 0.05).astype(np.uint8), self.k_zone)
+            jitter = cv2.morphologyEx(jitter, cv2.MORPH_CLOSE, self.k_fill)
+        cur = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        if idx >= self.warm_frames and (self.overlay is None or idx % self.overlay_every == 0):
+            r8 = np.clip(self.ref, 0, 255).astype(np.uint8)
+            local_range = cv2.subtract(cv2.dilate(r8, self.k_open), cv2.erode(r8, self.k_open))
+            cand = ((local_range > 150) & (self.band > 0)).astype(np.uint8)
+            cand = cv2.morphologyEx(cand, cv2.MORPH_CLOSE, self.k_line)
+            self.overlay = cv2.dilate(cand, self.k_ov)
+        fg = (fg_raw & self.keep).astype(np.uint8)
+        if self.overlay is not None:
+            fg[self.overlay > 0] = 0
+        # Clipped pixels (an over-exposed sky, glare) have lost their true colour, so a
+        # change there says nothing; objects still show through their unclipped parts.
+        fg[small.max(axis=2) >= 250] = 0
+        self.sup_frac = 0.0
+        if S.auto_suppress and idx >= self.suppress_after:
+            sup = cv2.dilate((self.chronic > 0.3).astype(np.uint8), self.k_open)
+            fg[sup > 0] = 0
+            self.sup_frac = float(sup.mean())
+        fg = cv2.morphologyEx(fg, cv2.MORPH_OPEN, self.k_open)
+        fg = cv2.morphologyEx(fg, cv2.MORPH_CLOSE, self.k_close)
+        return _SegOut(fg, skip=skip or idx < self.warm_frames, shadow=shadow,
+                       jitter=jitter, cur=cur, ref=self.ref)
 
 
 # --------------------------------------------------------------------------- analysis
@@ -261,14 +483,8 @@ def _analyze_with(path, S, info, clock, chain, t_start, progress, cancel, debug_
     confirm_frames = max(2, int(0.5 * afps + 0.5))
     lost_frames = max(2, int(0.8 * afps + 0.5))
     pad = max(4, int(0.03 * aw))
-    a_bg = 1.0 / (4.0 * afps)            # background time constant ~4 s
-    a_noise = 1.0 / (10.0 * afps)
-    a_chronic = 1.0 / (120.0 * afps)     # chronic-activity window ~2 min
-    warm_frames = int(2.0 * afps)
-    suppress_after = int(5 * afps)
-    k, floor = S.k_noise, S.floor
-    k_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
-    k_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    day = S.is_day
+    max_area = int(area_px * 0.25) if day else area_px + 1   # day: bigger = lighting, not an object
 
     ignore = np.zeros((ah, aw), np.uint8)
     for r in S.ignore_regions or []:
@@ -276,12 +492,12 @@ def _analyze_with(path, S, info, clock, chain, t_start, progress, cancel, debug_
         cv2.rectangle(ignore, (int(x * aw), int(y * ah)),
                       (int(math.ceil((x + w) * aw)), int(math.ceil((y + h) * ah))), 1, -1)
     keep = (ignore == 0)
-
-    bg = noise = chronic = None
+    seg = (_DaySegmenter if day else _NightSegmenter)(S, aw, ah, afps, keep)
+    warm_frames, suppress_after = seg.warm_frames, seg.suppress_after
+    floor = S.floor
     active: list[bool] = []
     scores: list[float] = []
     brightness: list[float] = []
-    gshift: list[float] = []
     global_runs: list[list] = []        # [start_idx, end_idx, sign]
     tracks: list[_Track] = []
     done_tracks: list[_Track] = []
@@ -310,57 +526,33 @@ def _analyze_with(path, S, info, clock, chain, t_start, progress, cancel, debug_
             small = cv2.resize(bgr, (aw, ah), interpolation=cv2.INTER_AREA)
             raw = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
             brightness.append(float(raw.mean()))
-            g = cv2.LUT(raw, _BOOST) if S.dark_boost else raw
-            f = cv2.GaussianBlur(g.astype(np.float32), (0, 0), 1.0)
-
             active.append(False)
             scores.append(0.0)
-
-            if bg is None:
-                bg = f.copy()
-                noise = np.full_like(f, 1.5)
-                chronic = np.zeros_like(f)
-            d = f - bg
-            # Global gain compensation: cheap webcams "breathe" (auto-exposure, keyframe
-            # pops). Remove the frame-wide median shift; flag big jumps as global light changes.
-            shift = float(np.median(d[::3, ::3]))
-            d -= shift
-            gshift.append(shift)
-            ad = np.abs(d)
-            thr = k * noise + floor
-            fg_raw = ad > thr
-
-            # learn statistics
-            if idx < warm_frames:
-                noise += (ad - noise) / (idx + 1)
-                np.maximum(noise, 0.5, out=noise)
-            else:
-                upd = ~fg_raw
-                noise[upd] += a_noise * (np.minimum(ad[upd], thr[upd]) - noise[upd])
-                np.maximum(noise, 0.5, out=noise)
-            bg += a_bg * (f - bg)
-            ac = max(1.0 / (idx + 1), a_chronic)
-            chronic += ac * (fg_raw.astype(np.float32) - chronic)
-
-            fg = (fg_raw & keep).astype(np.uint8)
-            if S.auto_suppress and idx >= suppress_after:
-                sup = cv2.dilate((chronic > 0.3).astype(np.uint8), k_open)
-                fg[sup > 0] = 0
-                sup_acc += float(sup.mean())
-            fg = cv2.morphologyEx(fg, cv2.MORPH_OPEN, k_open)
-            fg = cv2.morphologyEx(fg, cv2.MORPH_CLOSE, k_close)
+            so = seg.step(small, raw, idx)
+            fg, d, shift = so.fg, so.d, so.shift
+            sup_acc += seg.sup_frac
 
             blobs = []
-            if idx >= warm_frames:
+            if idx >= warm_frames and not so.skip:
                 n, labels, stats, cents = cv2.connectedComponentsWithStats(fg, connectivity=8)
                 if n > 1:
-                    bright_cnt = np.bincount(labels[(raw >= 200) & (fg > 0)], minlength=n)
-                    dsum = np.bincount(labels.ravel(), weights=d.ravel(), minlength=n)
+                    if day:
+                        bright_cnt = np.zeros(n, np.int64)          # sunlit scenes are bright everywhere
+                        dsum = np.ones(n)
+                    else:
+                        bright_cnt = np.bincount(labels[(raw >= 200) & (fg > 0)], minlength=n)
+                        dsum = np.bincount(labels.ravel(), weights=d.ravel(), minlength=n)
                     for j in range(1, n):
                         area = int(stats[j, cv2.CC_STAT_AREA])
-                        if area < min_area:
+                        if area < min_area or area > max_area:
                             continue
                         bb = tuple(int(v) for v in stats[j, :4])
+                        if so.shadow is not None and _shadow_dominated(so.shadow, bb, area, pad):
+                            continue
+                        if so.jitter is not None and _in_zone(so.jitter, labels, j, bb) >= 0.5:
+                            continue
+                        if so.cur is not None and _lighting_only(so.cur, so.ref, bb, pad):
+                            continue
                         blobs.append(dict(cx=float(cents[j][0]), cy=float(cents[j][1]), bbox=bb,
                                           area=area, bright=bright_cnt[j] > 0,
                                           dsign=1 if dsum[j] >= 0 else -1))
@@ -386,8 +578,10 @@ def _analyze_with(path, S, info, clock, chain, t_start, progress, cancel, debug_
             for ti, bl in assigned.items():
                 tr = tracks[ti]
                 tot = sum(b["area"] for b in bl)
+                px, py = tr.cx, tr.cy
                 tr.cx = sum(b["cx"] * b["area"] for b in bl) / tot
                 tr.cy = sum(b["cy"] * b["area"] for b in bl) / tot
+                tr.path += math.hypot(tr.cx - px, tr.cy - py)
                 xs = [b["bbox"][0] for b in bl] + [b["bbox"][0] + b["bbox"][2] for b in bl]
                 ys = [b["bbox"][1] for b in bl] + [b["bbox"][1] + b["bbox"][3] for b in bl]
                 tr.bbox = (min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys))
@@ -404,8 +598,15 @@ def _analyze_with(path, S, info, clock, chain, t_start, progress, cancel, debug_
                 tr.history.append((idx, tot / area_px * 100.0))
                 if len(tr.history) > 600:
                     tr.history = tr.history[-600:]
+                if day:
+                    # daylight: real movers make net progress in a consistent direction; leaves,
+                    # OSD digits and shadow fringes jitter back and forth
+                    net = math.hypot(tr.cx - tr.ox, tr.cy - tr.oy)
+                    moving = net >= disp_min and net >= 0.4 * tr.path
+                else:
+                    moving = tr.max_disp >= disp_min
                 if not tr.confirmed and (
-                        (tr.age >= confirm_frames and tr.max_disp >= disp_min) or tr.big_frames >= 2):
+                        (tr.age >= confirm_frames and moving) or (tr.big_frames >= 2 and not day)):
                     confirm(tr, idx)
                 elif tr.confirmed:
                     active[idx] = True
@@ -426,8 +627,8 @@ def _analyze_with(path, S, info, clock, chain, t_start, progress, cancel, debug_
                 frame_cand_area += b["area"]
                 boxes.append((b["bbox"], False))
 
-            # whole-frame light change (IR switch, floodlight, big auto-exposure step)
-            if idx >= warm_frames and abs(shift) > max(10.0, 2.0 * floor):
+            # whole-frame light change (IR switch, floodlight, big auto-exposure step) - night only
+            if not day and idx >= warm_frames and abs(shift) > max(10.0, 2.0 * floor):
                 active[idx] = True
                 scores[idx] += 100.0 * min(1.0, abs(shift) / 50.0)
                 sign = 1 if shift > 0 else -1
@@ -452,12 +653,13 @@ def _analyze_with(path, S, info, clock, chain, t_start, progress, cancel, debug_
                 bkt = int(idx / afps)
                 prev = buckets.get(bkt)
                 if prev is None or score > prev[0]:
-                    buckets[bkt] = (score, _thumb(bgr, boxes, aw, ah))
+                    buckets[bkt] = (score, _thumb(bgr, boxes, aw, ah, brighten=not day))
             if idx % int(30 * afps) == 0 and buckets:
                 _prune_buckets(buckets, active, idx, afps, S.merge_gap_s)
 
             if dbg is not None:
-                _debug_frame(dbg, small, fg, chronic, boxes, S.auto_suppress and idx >= suppress_after)
+                _debug_frame(dbg, small, fg, seg.chronic, boxes, S.auto_suppress and idx >= suppress_after,
+                             brighten=not day, shadow=so.shadow, zone=so.jitter)
 
             idx += 1
             if progress is not None:
@@ -498,8 +700,82 @@ def _analyze_with(path, S, info, clock, chain, t_start, progress, cancel, debug_
                       suppressed_pct=100.0 * sup_acc / max(1, idx - suppress_after), decoder=chain.name), rc
 
 
-def _thumb(bgr: np.ndarray, boxes, aw: int, ah: int) -> bytes:
-    img = cv2.LUT(bgr, _THUMB_LUT)
+def _shadow_dominated(shadow: np.ndarray, bb, area: int, pad: int) -> bool:
+    """Blob sits inside a much larger shadow region: the fringe of a cloud or tree shadow."""
+    x, y, w, h = bb
+    x0, y0 = max(0, x - pad), max(0, y - pad)
+    sh = int(np.count_nonzero(shadow[y0:y + h + pad, x0:x + w + pad]))
+    return sh > 2.0 * area
+
+
+_DESIGN: dict = {}
+
+
+def _detrend(p: np.ndarray) -> np.ndarray:
+    """Remove the best-fit smooth (quadratic) brightness surface: the shape a soft
+    shadow edge or a lighting gradient leaves across a patch."""
+    h, w = p.shape
+    key = (h, w)
+    if key not in _DESIGN:
+        yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+        xx = xx.ravel() / max(1, w - 1) - 0.5
+        yy = yy.ravel() / max(1, h - 1) - 0.5
+        A = np.stack([np.ones_like(xx), xx, yy, xx * xx, yy * yy, xx * yy], 1)
+        if len(_DESIGN) > 512:
+            _DESIGN.clear()
+        _DESIGN[key] = (A, np.linalg.pinv(A))
+    A, Ap = _DESIGN[key]
+    v = p.ravel()
+    return (v - A @ (Ap @ v)).reshape(h, w)
+
+
+def _detrend_masked(p: np.ndarray, m: np.ndarray) -> np.ndarray:
+    """_detrend fitted on (and returning) only the masked pixels."""
+    h, w = p.shape
+    A = _DESIGN.get((h, w))
+    if A is None:
+        _detrend(p)
+        A = _DESIGN[(h, w)]
+    A = A[0][m.ravel()]
+    v = p[m]
+    coef, *_ = np.linalg.lstsq(A, v, rcond=None)
+    return v - A @ coef
+
+
+def _lighting_only(cur: np.ndarray, ref: np.ndarray, bb, pad: int) -> bool:
+    """True if the patch is the same scene under different light (see _DaySegmenter)."""
+    x, y, w, h = bb
+    x0, y0 = max(0, x - pad), max(0, y - pad)
+    a = cur[y0:y + h + pad, x0:x + w + pad]
+    b = ref[y0:y + h + pad, x0:x + w + pad]
+    if a.size < 16 or a.shape[0] < 3 or a.shape[1] < 3:
+        return False
+    # Compare mid-tones only: burned-in OSD text (white strokes, black outline) and
+    # clipped highlights don't follow the light and would spoil the comparison.
+    m = (a > 16) & (a < 235) & (b > 16) & (b < 235)
+    if np.count_nonzero(m) >= max(16, 0.4 * m.size):
+        a, b = _detrend_masked(a, m), _detrend_masked(b, m)
+    else:
+        a, b = _detrend(a).ravel(), _detrend(b).ravel()
+    sa, sb = float(np.sqrt((a * a).mean())), float(np.sqrt((b * b).mean()))
+    if sa < 2.5 and sb < 2.5:                 # flat in both: only the brightness changed
+        return True
+    if sa < 1e-3 or sb < 1e-3:
+        return False
+    ncc = float((a * b).mean()) / (sa * sb)
+    return ncc > 0.8
+
+
+def _in_zone(zone: np.ndarray, labels: np.ndarray, j: int, bb) -> float:
+    """Fraction of blob j's pixels that lie inside a flicker zone."""
+    x, y, w, h = bb
+    m = labels[y:y + h, x:x + w] == j
+    tot = int(np.count_nonzero(m))
+    return float(np.count_nonzero(zone[y:y + h, x:x + w][m])) / tot if tot else 0.0
+
+
+def _thumb(bgr: np.ndarray, boxes, aw: int, ah: int, brighten: bool = True) -> bytes:
+    img = cv2.LUT(bgr, _THUMB_LUT) if brighten else bgr.copy()
     sx = bgr.shape[1] / aw
     sy = bgr.shape[0] / ah
     for (x, y, w, h), conf in boxes:
@@ -523,13 +799,17 @@ def _prune_buckets(buckets, active, idx, afps, gap):
             del buckets[b]
 
 
-def _debug_frame(proc, small, fg, chronic, boxes, sup_on):
-    a = cv2.LUT(small, _THUMB_LUT)
+def _debug_frame(proc, small, fg, chronic, boxes, sup_on, brighten=True, shadow=None, zone=None):
+    a = cv2.LUT(small, _THUMB_LUT) if brighten else small.copy()
     for (x, y, w, h), conf in boxes:
         cv2.rectangle(a, (x, y), (x + w, y + h), (60, 220, 255) if conf else (140, 140, 140), 1)
     m = cv2.cvtColor(fg * 255, cv2.COLOR_GRAY2BGR)
+    if shadow is not None:
+        m[shadow & (fg == 0)] = (110, 70, 70)             # shadows that were ignored
     c = np.clip(chronic * 255, 0, 255).astype(np.uint8)
     c = cv2.applyColorMap(c, cv2.COLORMAP_INFERNO)
+    if zone is not None:
+        c[zone > 0] = (c[zone > 0] * 0.4 + np.array([0, 120, 255]) * 0.6).astype(np.uint8)
     if sup_on:
         c[chronic > 0.3] = (255, 0, 255)
     try:
@@ -538,12 +818,14 @@ def _debug_frame(proc, small, fg, chronic, boxes, sup_on):
         pass
 
 
-_KIND_PRIORITY = ["headlights", "motion", "bright light", "light on", "light off"]
+_KIND_PRIORITY = ["headlights", "fast motion", "motion", "bright light", "light on", "light off"]
 
 
-def _track_kind(tr: _Track, afps: float, diag: float) -> str:
+def _track_kind(tr: _Track, afps: float, diag: float, day: bool = False) -> str:
     secs = max(1e-6, tr.age / afps)
     speed = tr.max_disp / diag / secs            # fraction of diagonal per second
+    if day:
+        return "fast motion" if speed >= 0.12 else "motion"
     if tr.sudden and tr.big_frames >= 2 and tr.max_disp < 0.12 * diag:
         return "light on" if tr.dsign > 0 else "light off"
     if tr.bright:
@@ -582,15 +864,17 @@ def _build_events(path, info, clock, S, afps, active, scores, brightness, bucket
     for (a, b) in merged:
         if (b - a + 1) < min_len:
             continue
-        if S.night_only:
+        if S.scene_only:
             pre = br[max(0, a - int(2 * afps)):a + 1]
-            if pre.size and float(np.median(pre)) > S.night_threshold:
-                continue
+            if pre.size:
+                bright_scene = float(np.median(pre)) > S.night_threshold
+                if bright_scene != S.is_day:
+                    continue
         peak = a + int(np.argmax(sc[a:b + 1]))
         kinds = set()
         for tr in tracks:
             if tr.first_active is not None and tr.first_active <= b and tr.last >= a:
-                kinds.add(_track_kind(tr, afps, diag))
+                kinds.add(_track_kind(tr, afps, diag, S.is_day))
         for g0, g1, sign in global_runs:
             if g0 <= b and g1 >= a:
                 kinds.add("light on" if sign > 0 else "light off")

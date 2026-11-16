@@ -153,7 +153,7 @@ def _encode_segment(seg: Segment, i: int, n: int, tmp: Path, S: Settings, W: int
     vf = [f"trim=start={seg.start - pre:.3f}:duration={dur:.3f}", "setpts=PTS-STARTPTS",
           f"scale={W}:{H}:force_original_aspect_ratio=decrease",
           f"pad={W}:{H}:(ow-iw)/2:(oh-ih)/2", "setsar=1", f"fps={FPS}"]
-    if S.brighten_output:
+    if S.brighten_output and not S.is_day:
         vf.append("eq=gamma=1.6")
     if use_text:
         tname = f"seg_{i:05d}.txt"
@@ -407,11 +407,11 @@ def write_reports(results: list[FileResult], run_dir: Path, S: Settings,
     txt_p.write_text("\n".join(lines), encoding="utf-8")
 
     html_p = run_dir / "report.html"
-    html_p.write_text(_html(results, rows, compilation, run_dir), encoding="utf-8")
+    html_p.write_text(_html(results, rows, compilation, run_dir, S.is_day), encoding="utf-8")
     return dict(csv=csv_p, json=json_p, txt=txt_p, html=html_p)
 
 
-def _html(results, rows, compilation, run_dir) -> str:
+def _html(results, rows, compilation, run_dir, day: bool = False) -> str:
     esc = html.escape
     by_file: dict[str, list] = {}
     for row in rows:
@@ -438,19 +438,25 @@ def _html(results, rows, compilation, run_dir) -> str:
     if compilation:
         video = (f'<video id="v" src="{esc(compilation.name)}" controls preload="metadata"></video>'
                  '<p class="dim">Click an event to jump to it in the compilation.</p>')
-    return f"""<!DOCTYPE html><html><head><meta charset="utf-8"><title>Nightwatch report</title>
+    if day:
+        pal = dict(bg="#f3f5f8", fg="#1d232b", dim="#66707c", err="#c62828", card="#ffffff",
+                   border="#d3d9e1", hover="#2f7bd8", kind="#e8eef6", title="Nightwatch report (day mode)")
+    else:
+        pal = dict(bg="#111316", fg="#e6e6e6", dim="#8b9098", err="#ff8a80", card="#1b1e23",
+                   border="#262a31", hover="#f5c542", kind="#2b3038", title="Nightwatch report")
+    return f"""<!DOCTYPE html><html><head><meta charset="utf-8"><title>{pal['title']}</title>
 <style>
-body{{background:#111316;color:#e6e6e6;font:14px/1.4 system-ui,sans-serif;margin:24px;}}
+body{{background:{pal['bg']};color:{pal['fg']};font:14px/1.4 system-ui,sans-serif;margin:24px;}}
 h1{{font-size:20px;margin:0 0 4px}} h2{{font-size:15px;margin:28px 0 10px;font-weight:600}}
-.dim{{color:#8b9098;font-weight:400}} .err{{color:#ff8a80}}
+.dim{{color:{pal['dim']};font-weight:400}} .err{{color:{pal['err']}}}
 video{{width:100%;max-width:1100px;background:#000;border-radius:6px;display:block}}
 .grid{{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:12px}}
-.card{{background:#1b1e23;border-radius:6px;overflow:hidden;border:1px solid #262a31}}
-.card[data-t]{{cursor:pointer}} .card[data-t]:hover{{border-color:#f5c542}}
+.card{{background:{pal['card']};border-radius:6px;overflow:hidden;border:1px solid {pal['border']}}}
+.card[data-t]{{cursor:pointer}} .card[data-t]:hover{{border-color:{pal['hover']}}}
 .card img{{width:100%;display:block}} .meta{{padding:8px 10px}}
-.kind{{background:#2b3038;border-radius:3px;padding:1px 6px;font-size:12px;margin-left:4px}}
+.kind{{background:{pal['kind']};border-radius:3px;padding:1px 6px;font-size:12px;margin-left:4px}}
 </style></head><body>
-<h1>Nightwatch report</h1><p class="dim">Generated {datetime.now():%Y-%m-%d %H:%M} ·
+<h1>{pal['title']}</h1><p class="dim">Generated {datetime.now():%Y-%m-%d %H:%M} ·
 {len(rows)} event(s) across {len(results)} file(s)</p>
 {video}{''.join(parts)}
 <script>
